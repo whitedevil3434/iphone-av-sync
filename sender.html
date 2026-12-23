@@ -19,6 +19,7 @@
     button, select { border: 1px solid rgba(148,163,184,0.35); background: rgba(15,23,42,0.88); color: #fff; padding: 10px 13px; border-radius: 10px; font-size: 13px; font-weight: 600; }
     button.primary { background: #0284c7; border-color: #38bdf8; }
     button.active { background: #16a34a; border-color: #4ade80; }
+    button.warn { background: #b45309; border-color: #f59e0b; }
     button.danger { background: #dc2626; border-color: #f87171; }
     #flash { position: fixed; inset: 0; background: #fff; opacity: 0; pointer-events: none; z-index: 50; transition: opacity 40ms linear; }
     #stealth { position: fixed; inset: 0; background: #000; z-index: 60; display: none; align-items: center; justify-content: center; color: #475569; font-size: 13px; text-align: center; }
@@ -35,7 +36,7 @@
     <div class="bar">
       <div>
         <div class="status"><span class="dot" id="dot"></span><span id="stateLabel">Tap Start to sync Camera + Mic</span></div>
-        <div class="stats" id="stats">Ready</div>
+        <div class="stats" id="stats">Ready • Call Mode (Echo Cancel ON)</div>
       </div>
       <div id="meterWrap"><div id="meterBar"></div></div>
     </div>
@@ -45,7 +46,7 @@
         <button class="primary" id="startBtn" onclick="startAll()">Start Camera + Mic</button>
         <button onclick="flipCamera()">Flip</button>
         <button id="micBtn" onclick="toggleMic()">Mic: ON</button>
-        <button id="rawAudioBtn" onclick="toggleRawAudio()">Studio Raw: ON</button>
+        <button id="rawAudioBtn" class="active" onclick="toggleRawAudio()">Audio: Call Mode</button>
         <select id="preset" onchange="applyQuality()">
           <option value="1080p30" selected>1080p 30fps</option>
           <option value="1080p60">1080p 60fps</option>
@@ -87,11 +88,14 @@
     let conn = null;
     let localStream = null;
     let audioCtx = null;
+    let meterSource = null;
     let analyser = null;
+    let meterRafId = null;
     let wakeLock = null;
     let facingMode = "environment";
     let micEnabled = true;
-    let rawAudio = true;
+    // Default false = Call Mode (echoCancellation/noiseSuppression/AGC ON) for WhatsApp & Messenger calls
+    let rawAudio = params.get("mode") === "raw";
     let started = false;
     let statsTimer = null;
     let retryTimer = null;
@@ -99,6 +103,17 @@
     function setStatus(text, mode = "wait") {
       document.getElementById("stateLabel").textContent = text;
       document.getElementById("dot").className = "dot" + (mode === "live" ? " live" : mode === "err" ? " err" : "");
+    }
+
+    function updateAudioModeUI() {
+      const btn = document.getElementById("rawAudioBtn");
+      if (rawAudio) {
+        btn.textContent = "Audio: Studio Raw";
+        btn.className = "warn";
+      } else {
+        btn.textContent = "Audio: Call Mode";
+        btn.className = "active";
+      }
     }
 
     async function acquireWakeLock() {
@@ -113,13 +128,30 @@
       document.getElementById("stealth").style.display = on ? "flex" : "none";
     }
 
+    function teardownMeter() {
+      if (meterRafId != null) {
+        cancelAnimationFrame(meterRafId);
+        meterRafId = null;
+      }
+      if (meterSource) {
+        try { meterSource.disconnect(); } catch (_) {}
+        meterSource = null;
+      }
+      if (analyser) {
+        try { analyser.disconnect(); } catch (_) {}
+        analyser = null;
+      }
+    }
+
     async function openMedia() {
       const p = PRESETS[document.getElementById("preset").value] || PRESETS["1080p30"];
+      if (localStream) {
+        localStream.getTracks().forEach((t) => t.stop());
+      }
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: { ideal: facingMode }, width: { ideal: p.width }, height: { ideal: p.height }, frameRate: { ideal: p.frameRate } },
         audio: { sampleRate: { ideal: 48000 }, channelCount: { ideal: 1 }, echoCancellation: !rawAudio, noiseSuppression: !rawAudio, autoGainControl: !rawAudio }
       });
-      if (localStream) localStream.getTracks().forEach((t) => t.stop());
       localStream = stream;
       localStream.getAudioTracks().forEach((t) => (t.enabled = micEnabled));
       document.getElementById("preview").srcObject = localStream;
@@ -129,12 +161,13 @@
 
     function setupMeter(stream) {
       try {
+        teardownMeter();
         if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
         if (audioCtx.state === "suspended") audioCtx.resume();
-        const src = audioCtx.createMediaStreamSource(stream);
+        meterSource = audioCtx.createMediaStreamSource(stream);
         analyser = audioCtx.createAnalyser();
         analyser.fftSize = 256;
-        src.connect(analyser);
+        meterSource.connect(analyser);
         const data = new Uint8Array(analyser.frequencyBinCount);
         const tick = () => {
           if (!analyser) return;
@@ -145,7 +178,7 @@
             if (v > peak) peak = v;
           }
           document.getElementById("meterBar").style.width = `${Math.min(100, Math.round(peak * 180))}%`;
-          requestAnimationFrame(tick);
+          meterRafId = requestAnimationFrame(tick);
         };
         tick();
       } catch (_) {}
@@ -182,10 +215,14 @@
 
       if (conn) { try { conn.close(); } catch (_) {} }
       conn = peer.connect(receiverId, { reliable: true });
+      conn.on("open", () => {
+        conn.send({ type: "telemetry", rawAudio });
+      });
       conn.on("data", (msg) => {
         if (msg?.type === "control") {
           if (msg.action === "flip-camera") flipCamera();
           if (msg.action === "toggle-mic") toggleMic();
+          if (msg.action === "toggle-audio-mode") toggleRawAudio();
           if (msg.action === "sync-test") runSyncTest();
         }
       });
@@ -221,18 +258,21 @@
     async function reportStats() {
       const pc = call?.peerConnection;
       if (!pc) return;
-      const stats = await pc.getStats();
-      let rtt = 0, fps = 0, w = 0, h = 0;
-      stats.forEach((r) => {
-        if (r.type === "candidate-pair" && r.state === "succeeded" && r.currentRoundTripTime != null) rtt = Math.round(r.currentRoundTripTime * 1000);
-        if (r.type === "outbound-rtp" && r.kind === "video") {
-          fps = Math.round(r.framesPerSecond || 0);
-          w = r.frameWidth || 0;
-          h = r.frameHeight || 0;
-        }
-      });
-      document.getElementById("stats").textContent = `${w}x${h} @ ${fps}fps • RTT ${rtt}ms • ${facingMode}`;
-      if (conn?.open) conn.send({ type: "telemetry", rtt, fps, w, h });
+      try {
+        const stats = await pc.getStats();
+        let rtt = 0, fps = 0, w = 0, h = 0;
+        stats.forEach((r) => {
+          if (r.type === "candidate-pair" && r.state === "succeeded" && r.currentRoundTripTime != null) rtt = Math.round(r.currentRoundTripTime * 1000);
+          if (r.type === "outbound-rtp" && r.kind === "video") {
+            fps = Math.round(r.framesPerSecond || 0);
+            w = r.frameWidth || 0;
+            h = r.frameHeight || 0;
+          }
+        });
+        const modeLabel = rawAudio ? "Studio Raw" : "Call Mode";
+        document.getElementById("stats").textContent = `${w}x${h} @ ${fps}fps • RTT ${rtt}ms • ${facingMode} • ${modeLabel}`;
+        if (conn?.open) conn.send({ type: "telemetry", rtt, fps, w, h, rawAudio });
+      } catch (_) {}
     }
 
     async function startAll() {
@@ -249,13 +289,18 @@
     }
 
     async function replaceMediaTracks() {
-      await openMedia();
-      const pc = call?.peerConnection;
-      if (!pc) return;
-      for (const sender of pc.getSenders()) {
-        if (!sender.track) continue;
-        const next = sender.track.kind === "video" ? localStream.getVideoTracks()[0] : localStream.getAudioTracks()[0];
-        if (next) await sender.replaceTrack(next);
+      try {
+        await openMedia();
+        const pc = call?.peerConnection;
+        if (!pc) return;
+        for (const sender of pc.getSenders()) {
+          if (!sender.track) continue;
+          const next = sender.track.kind === "video" ? localStream.getVideoTracks()[0] : localStream.getAudioTracks()[0];
+          if (next) await sender.replaceTrack(next);
+        }
+        if (conn?.open) conn.send({ type: "telemetry", rawAudio });
+      } catch (err) {
+        setStatus("Switch failed: " + err.message, "err");
       }
     }
 
@@ -273,7 +318,7 @@
 
     async function toggleRawAudio() {
       rawAudio = !rawAudio;
-      document.getElementById("rawAudioBtn").textContent = `Studio Raw: ${rawAudio ? "ON" : "OFF"}`;
+      updateAudioModeUI();
       if (started) await replaceMediaTracks();
     }
 
@@ -301,6 +346,7 @@
       });
     }
 
+    updateAudioModeUI();
     window.addEventListener("online", () => { if (started) connectToReceiver(); });
   </script>
 </body>

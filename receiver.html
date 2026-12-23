@@ -11,21 +11,28 @@
     .status { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; }
     .dot { width: 9px; height: 9px; border-radius: 50%; background: #f59e0b; }
     .dot.live { background: #22c55e; box-shadow: 0 0 10px #22c55e; }
+    .dot.err { background: #ef4444; }
     .stats { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px; color: #93c5fd; }
     .stage { flex: 1; display: flex; align-items: center; justify-content: center; position: relative; overflow: hidden; background: #000; }
     video { max-width: 100%; max-height: 100%; width: 100%; height: 100%; object-fit: contain; }
-    .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: center; padding: 10px 14px; background: #0f172a; border-top: 1px solid #24324e; font-size: 12px; }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: center; padding: 10px 14px; background: #0f172a; border-top: 1px solid #24324e; font-size: 12px; }
     button, select, input[type=range] { border: 1px solid #334155; background: #1e293b; color: #f8fafc; padding: 7px 11px; border-radius: 8px; font-size: 12px; cursor: pointer; }
     button.primary { background: #0284c7; border-color: #38bdf8; }
-    .meter { width: 110px; height: 8px; background: #1e293b; border-radius: 99px; overflow: hidden; border: 1px solid #334155; }
+    button.active { background: #16a34a; border-color: #4ade80; }
+    button.warn { background: #b45309; border-color: #f59e0b; }
+    .meter { width: 100px; height: 8px; background: #1e293b; border-radius: 99px; overflow: hidden; border: 1px solid #334155; }
     .meter > div { height: 100%; width: 0%; background: #22c55e; }
+    .hint { width: 100%; text-align: center; font-size: 11px; color: #fbbf24; }
+    .hint:empty { display: none; }
     body.clean .topbar, body.clean .controls { display: none; }
     #exitClean { display: none; position: fixed; top: 10px; right: 10px; z-index: 20; opacity: 0.45; }
     body.clean #exitClean { display: block; }
+    body.obs #exitClean { opacity: 0; transition: opacity 150ms ease; }
+    body.obs:hover #exitClean { opacity: 0.65; }
   </style>
 </head>
 <body>
-  <button id="exitClean" onclick="document.body.classList.remove('clean')">Exit Clean Feed</button>
+  <button id="exitClean" onclick="exitCleanMode()">Exit Clean Feed</button>
 
   <div class="topbar">
     <div class="status"><span class="dot" id="dot"></span><span id="stateLabel">Starting receiver…</span></div>
@@ -45,10 +52,14 @@
     <select id="outputSelect" onchange="changeAudioOutput(this.value)" title="Pick BlackHole 2ch in Chrome">
       <option value="">Default Output</option>
     </select>
+    <button id="labelsBtn" onclick="unlockDeviceLabels()" title="Ask temporary mic permission once so Chrome reveals BlackHole 2ch label">Show Names</button>
     <button onclick="sendControl('flip-camera')">Flip Cam</button>
     <button onclick="sendControl('toggle-mic')">Toggle Mic</button>
+    <button id="audioModeBtn" onclick="sendControl('toggle-audio-mode')" title="Call Mode enables Echo Cancellation for WhatsApp/Messenger">Call Mode</button>
     <button onclick="sendControl('sync-test')">Sync Beep</button>
-    <button onclick="document.body.classList.add('clean')">Clean OBS Feed</button>
+    <button onclick="copyObsUrl()" title="Copy clean OBS Browser Source URL">Copy OBS URL</button>
+    <button onclick="enterCleanMode()">Clean OBS Feed</button>
+    <div class="hint" id="hint"></div>
   </div>
 
   <script src="./vendor/peerjs.min.js"></script>
@@ -56,6 +67,11 @@
     const params = new URLSearchParams(location.search);
     const room = (params.get("room") || localStorage.getItem("avsync_room") || "defaultroom").replace(/[^a-zA-Z0-9_-]/g, "");
     const receiverId = `avsync-${room}-rx`;
+    const isObsMode = params.get("obs") === "1";
+    const startClean = params.get("clean") === "1" || isObsMode;
+    const autoAudio = params.get("autoaudio") === "1" || isObsMode;
+    const sinkHint = (params.get("sink") || "").toLowerCase();
+    const savedDelay = params.get("delay") ?? localStorage.getItem("avsync_delay") ?? "0";
 
     const peerOpts = {
       config: {
@@ -68,19 +84,38 @@
       }
     };
 
+    const supportsSinkId = typeof AudioContext !== "undefined" && typeof AudioContext.prototype.setSinkId === "function";
+
     let peer = null;
     let activeCall = null;
     let activeConn = null;
     let audioCtx = null;
+    let sourceNode = null;
     let delayNode = null;
     let analyser = null;
-    let audioEnabled = false;
+    let vuRafId = null;
+    let audioEnabled = autoAudio;
     let remoteStream = null;
     let statsTimer = null;
+    let senderAudioMode = null;
+    let selectedSinkId = localStorage.getItem("avsync_sink_id") || "";
+    let selectedSinkLabel = localStorage.getItem("avsync_sink_label") || "";
 
-    function setStatus(text, live = false) {
+    function setStatus(text, mode = "wait") {
       document.getElementById("stateLabel").textContent = text;
-      document.getElementById("dot").className = "dot" + (live ? " live" : "");
+      document.getElementById("dot").className = "dot" + (mode === "live" ? " live" : mode === "err" ? " err" : "");
+    }
+
+    function setHint(text) {
+      document.getElementById("hint").textContent = text || "";
+    }
+
+    function enterCleanMode() {
+      document.body.classList.add("clean");
+    }
+
+    function exitCleanMode() {
+      document.body.classList.remove("clean");
     }
 
     function sendControl(action) {
@@ -88,41 +123,184 @@
     }
 
     function setDelay(ms) {
-      document.getElementById("delayLabel").textContent = `${ms} ms`;
-      if (delayNode) delayNode.delayTime.value = Number(ms) / 1000;
+      const clamped = Math.max(0, Math.min(1000, Number(ms) || 0));
+      document.getElementById("delaySlider").value = String(clamped);
+      document.getElementById("delayLabel").textContent = `${clamped} ms`;
+      localStorage.setItem("avsync_delay", String(clamped));
+      if (delayNode) delayNode.delayTime.value = clamped / 1000;
+    }
+
+    function updateAudioModeBtn(isRaw) {
+      senderAudioMode = isRaw;
+      const btn = document.getElementById("audioModeBtn");
+      if (isRaw === true) {
+        btn.textContent = "Studio Raw";
+        btn.className = "warn";
+      } else {
+        btn.textContent = "Call Mode";
+        btn.className = "active";
+      }
+    }
+
+    function obsUrl() {
+      const base = location.origin + location.pathname;
+      const delay = document.getElementById("delaySlider").value || "0";
+      return `${base}?room=${encodeURIComponent(room)}&clean=1&autoaudio=1&obs=1&delay=${encodeURIComponent(delay)}`;
+    }
+
+    async function copyObsUrl() {
+      try {
+        await navigator.clipboard.writeText(obsUrl());
+        setHint("Copied OBS Browser Source URL! Paste into OBS → Browser Source (1920x1080, Control audio via OBS ON).");
+      } catch (_) {
+        prompt("Copy OBS Browser Source URL:", obsUrl());
+      }
+    }
+
+    async function applyOutputSink(deviceId) {
+      if (!supportsSinkId) return false;
+      if (!audioCtx) return false;
+      try {
+        await audioCtx.setSinkId(deviceId || "");
+        return true;
+      } catch (err) {
+        setHint("Output routing failed: " + err.message);
+        return false;
+      }
     }
 
     async function refreshOutputs() {
       if (!navigator.mediaDevices?.enumerateDevices) return;
       const devices = await navigator.mediaDevices.enumerateDevices();
+      const outputs = devices.filter((d) => d.kind === "audiooutput");
       const sel = document.getElementById("outputSelect");
-      const current = sel.value;
+      const hasLabels = outputs.some((d) => Boolean(d.label));
+
       sel.innerHTML = `<option value="">Default Output</option>`;
-      devices.filter((d) => d.kind === "audiooutput").forEach((d) => {
+      let matchedId = "";
+      outputs.forEach((d) => {
         const opt = document.createElement("option");
         opt.value = d.deviceId;
         opt.textContent = d.label || `Audio Output ${d.deviceId.slice(0, 6)}`;
         sel.appendChild(opt);
+        if (!matchedId && sinkHint && d.label.toLowerCase().includes(sinkHint)) {
+          matchedId = d.deviceId;
+        } else if (!matchedId && selectedSinkLabel && d.label === selectedSinkLabel) {
+          matchedId = d.deviceId;
+        } else if (!matchedId && selectedSinkId && d.deviceId === selectedSinkId) {
+          matchedId = d.deviceId;
+        }
       });
-      sel.value = current;
+
+      if (matchedId) {
+        sel.value = matchedId;
+        selectedSinkId = matchedId;
+        const chosen = outputs.find((d) => d.deviceId === matchedId);
+        if (chosen?.label) selectedSinkLabel = chosen.label;
+        if (audioCtx && supportsSinkId) await applyOutputSink(matchedId);
+      } else {
+        sel.value = "";
+      }
+
+      if (!supportsSinkId && !isObsMode) {
+        setHint("Note: This browser does not support setSinkId. For BlackHole 2ch mic routing, use Google Chrome OR OBS Browser Source (Recommended).");
+      } else if (!hasLabels && outputs.length > 0 && !isObsMode) {
+        setHint("Click 'Show Names' once so Chrome shows 'BlackHole 2ch' instead of IDs.");
+      } else if (hasLabels && !outputs.some((d) => d.label.toLowerCase().includes("blackhole")) && !isObsMode) {
+        setHint("BlackHole 2ch not detected yet. Run setup-mac-cam-mic.sh and reboot/restart CoreAudio for virtual mic.");
+      }
+    }
+
+    async function unlockDeviceLabels() {
+      if (!navigator.mediaDevices?.getUserMedia) return;
+      try {
+        const tmp = await navigator.mediaDevices.getUserMedia({ audio: true });
+        tmp.getTracks().forEach((t) => t.stop());
+        setHint("");
+        await refreshOutputs();
+      } catch (err) {
+        setHint("Permission denied — cannot read device names: " + err.message);
+      }
     }
 
     async function changeAudioOutput(deviceId) {
-      if (!audioCtx || !audioCtx.setSinkId) return;
-      try { await audioCtx.setSinkId(deviceId || ""); } catch (err) { alert("Output routing failed: " + err.message); }
+      const sel = document.getElementById("outputSelect");
+      const label = sel.selectedOptions[0]?.textContent || "";
+      selectedSinkId = deviceId || "";
+      selectedSinkLabel = deviceId ? label : "";
+      localStorage.setItem("avsync_sink_id", selectedSinkId);
+      localStorage.setItem("avsync_sink_label", selectedSinkLabel);
+
+      if (!supportsSinkId && !isObsMode) {
+        setHint("Output routing needs Chrome or OBS Browser Source (Control audio via OBS).");
+        return;
+      }
+      if (!audioCtx) {
+        setHint("Saved output selection — click 'Enable Audio Output' to activate routing.");
+        return;
+      }
+      const ok = await applyOutputSink(selectedSinkId);
+      if (ok) {
+        setHint(selectedSinkLabel ? `Audio routed to: ${selectedSinkLabel}` : "Audio routed to Default Output.");
+      }
     }
 
-    function connectAudioGraph(stream) {
-      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
-      if (audioCtx.state === "suspended") audioCtx.resume();
-      const src = audioCtx.createMediaStreamSource(stream);
+    function teardownAudioGraph() {
+      if (vuRafId != null) {
+        cancelAnimationFrame(vuRafId);
+        vuRafId = null;
+      }
+      if (sourceNode) {
+        try { sourceNode.disconnect(); } catch (_) {}
+        sourceNode = null;
+      }
+      if (delayNode) {
+        try { delayNode.disconnect(); } catch (_) {}
+        delayNode = null;
+      }
+      if (analyser) {
+        try { analyser.disconnect(); } catch (_) {}
+        analyser = null;
+      }
+    }
+
+    async function connectAudioGraph(stream) {
+      if (!stream || stream.getAudioTracks().length === 0) return;
+      teardownAudioGraph();
+
+      if (!audioCtx) {
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        audioCtx = new Ctx({ sampleRate: 48000 });
+      }
+      if (audioCtx.state === "suspended") {
+        try {
+          await audioCtx.resume();
+        } catch (_) {}
+      }
+
+      if (selectedSinkId && supportsSinkId && !isObsMode) {
+        await applyOutputSink(selectedSinkId);
+      }
+
+      sourceNode = audioCtx.createMediaStreamSource(stream);
       delayNode = audioCtx.createDelay(2.0);
-      delayNode.delayTime.value = Number(document.getElementById("delaySlider").value) / 1000;
+      delayNode.delayTime.value = (Number(document.getElementById("delaySlider").value) || 0) / 1000;
       analyser = audioCtx.createAnalyser();
       analyser.fftSize = 256;
-      src.connect(delayNode);
+      sourceNode.connect(delayNode);
       delayNode.connect(analyser);
       analyser.connect(audioCtx.destination);
+
+      const btn = document.getElementById("audioBtn");
+      if (audioCtx.state === "running") {
+        btn.textContent = "Audio Active (48kHz)";
+        btn.className = "active";
+      } else {
+        btn.textContent = "Tap to Unlock Audio";
+        btn.className = "warn";
+        setHint("Browser blocked autoplay — click 'Tap to Unlock Audio' once.");
+      }
+
       const data = new Uint8Array(analyser.frequencyBinCount);
       const tick = () => {
         if (!analyser) return;
@@ -133,42 +311,56 @@
           if (v > peak) peak = v;
         }
         document.getElementById("vuBar").style.width = `${Math.min(100, Math.round(peak * 180))}%`;
-        requestAnimationFrame(tick);
+        vuRafId = requestAnimationFrame(tick);
       };
       tick();
     }
 
     async function enableAudio() {
       audioEnabled = true;
-      document.getElementById("audioBtn").textContent = "Audio Active (48kHz)";
-      document.getElementById("audioBtn").className = "";
-      if (remoteStream) connectAudioGraph(remoteStream);
+      if (remoteStream) {
+        await connectAudioGraph(remoteStream);
+      } else {
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        if (!audioCtx) audioCtx = new Ctx({ sampleRate: 48000 });
+        if (audioCtx.state === "suspended") {
+          try { await audioCtx.resume(); } catch (_) {}
+        }
+        if (selectedSinkId && supportsSinkId && !isObsMode) {
+          await applyOutputSink(selectedSinkId);
+        }
+        document.getElementById("audioBtn").textContent = "Audio Active (48kHz)";
+        document.getElementById("audioBtn").className = "active";
+      }
       await refreshOutputs();
     }
 
     async function pollStats() {
       const pc = activeCall?.peerConnection;
       if (!pc) return;
-      const stats = await pc.getStats();
-      let fps = 0, w = 0, h = 0, vj = 0, aj = 0, lost = 0, rtt = 0;
-      stats.forEach((r) => {
-        if (r.type === "inbound-rtp" && r.kind === "video") {
-          fps = Math.round(r.framesPerSecond || 0);
-          w = r.frameWidth || 0;
-          h = r.frameHeight || 0;
-          vj = Math.round((r.jitter || 0) * 1000);
-          lost = r.packetsLost || 0;
-        }
-        if (r.type === "inbound-rtp" && r.kind === "audio") aj = Math.round((r.jitter || 0) * 1000);
-        if (r.type === "candidate-pair" && r.state === "succeeded" && r.currentRoundTripTime != null) rtt = Math.round(r.currentRoundTripTime * 1000);
-      });
-      document.getElementById("stats").textContent = `${w}x${h} @ ${fps}fps • RTT ${rtt}ms • V-Jitter ${vj}ms • A-Jitter ${aj}ms • Lost ${lost}`;
+      try {
+        const stats = await pc.getStats();
+        let fps = 0, w = 0, h = 0, vj = 0, aj = 0, lost = 0, rtt = 0;
+        stats.forEach((r) => {
+          if (r.type === "inbound-rtp" && r.kind === "video") {
+            fps = Math.round(r.framesPerSecond || 0);
+            w = r.frameWidth || 0;
+            h = r.frameHeight || 0;
+            vj = Math.round((r.jitter || 0) * 1000);
+            lost = r.packetsLost || 0;
+          }
+          if (r.type === "inbound-rtp" && r.kind === "audio") aj = Math.round((r.jitter || 0) * 1000);
+          if (r.type === "candidate-pair" && r.state === "succeeded" && r.currentRoundTripTime != null) rtt = Math.round(r.currentRoundTripTime * 1000);
+        });
+        const modeTag = senderAudioMode === true ? "StudioRaw" : senderAudioMode === false ? "CallMode" : "";
+        document.getElementById("stats").textContent = `${w}x${h} @ ${fps}fps • RTT ${rtt}ms • V-Jitter ${vj}ms • A-Jitter ${aj}ms • Lost ${lost}${modeTag ? " • " + modeTag : ""}`;
+      } catch (_) {}
     }
 
     function initPeer() {
       peer = new Peer(receiverId, peerOpts);
       peer.on("open", () => {
-        setStatus(`Waiting for iPhone Sender (room: ${room})…`, false);
+        setStatus(`Waiting for iPhone Sender (room: ${room})…`, "wait");
       });
       peer.on("call", (incoming) => {
         if (activeCall) { try { activeCall.close(); } catch (_) {} }
@@ -176,30 +368,60 @@
         incoming.answer();
         incoming.on("stream", (stream) => {
           remoteStream = stream;
-          document.getElementById("remoteVideo").srcObject = stream;
+          const videoEl = document.getElementById("remoteVideo");
+          videoEl.srcObject = stream;
+          videoEl.play().catch(() => {});
           if (audioEnabled) connectAudioGraph(stream);
-          setStatus("LIVE — Camera + Mic Synced", true);
+          setStatus("LIVE — Camera + Mic Synced", "live");
           clearInterval(statsTimer);
           statsTimer = setInterval(pollStats, 1200);
         });
         incoming.on("close", () => {
-          setStatus(`iPhone disconnected — waiting (room: ${room})…`, false);
+          teardownAudioGraph();
+          setStatus(`iPhone disconnected — waiting (room: ${room})…`, "wait");
         });
       });
       peer.on("connection", (conn) => {
         activeConn = conn;
         conn.on("data", (msg) => {
-          if (msg?.type === "sync-beacon") setStatus("SYNC BEACON received!", true);
+          if (msg?.type === "sync-beacon") setStatus("SYNC BEACON received!", "live");
+          if (msg?.type === "telemetry" && typeof msg.rawAudio === "boolean") {
+            updateAudioModeBtn(msg.rawAudio);
+          }
         });
       });
       peer.on("disconnected", () => {
-        setStatus("Signal dropped — reconnecting…", false);
+        setStatus("Signal dropped — reconnecting…", "err");
         setTimeout(() => { try { peer.reconnect(); } catch (_) {} }, 1500);
       });
       peer.on("error", (err) => {
-        setStatus("Receiver error: " + err.type, false);
+        if (err.type === "unavailable-id") {
+          setStatus("Duplicate Receiver open for this room!", "err");
+          setHint("Another Chrome tab or OBS Browser Source is already using this room ID. Close the duplicate (or use a New Room).");
+        } else {
+          setStatus("Receiver error: " + err.type, "err");
+        }
       });
     }
+
+    if (isObsMode) document.body.classList.add("obs");
+    if (startClean) enterCleanMode();
+    setDelay(savedDelay);
+    updateAudioModeBtn(false);
+    if (navigator.mediaDevices?.addEventListener) {
+      navigator.mediaDevices.addEventListener("devicechange", refreshOutputs);
+    }
+    window.addEventListener("click", () => {
+      if (audioEnabled && audioCtx && audioCtx.state === "suspended") {
+        audioCtx.resume().then(() => {
+          if (audioCtx.state === "running") {
+            document.getElementById("audioBtn").textContent = "Audio Active (48kHz)";
+            document.getElementById("audioBtn").className = "active";
+            setHint("");
+          }
+        }).catch(() => {});
+      }
+    });
 
     initPeer();
     refreshOutputs();

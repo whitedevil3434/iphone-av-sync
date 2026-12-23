@@ -66,6 +66,14 @@
           <a class="btn primary" id="openReceiver">Open Mac Receiver</a>
           <button onclick="copyEl('senderUrl')">Copy iPhone Link</button>
         </div>
+        <div>
+          <div class="muted" style="margin-bottom:4px;"><b>OBS Browser Source URL (Recommended for WhatsApp / Messenger):</b></div>
+          <div class="url-box" id="obsReceiverUrl"></div>
+          <div class="row" style="margin-top:6px;">
+            <button onclick="copyEl('obsReceiverUrl')">Copy OBS URL</button>
+          </div>
+          <div class="muted" style="margin-top:4px;">Don't open Chrome Receiver and OBS Browser Source at the same time (same room ID collides).</div>
+        </div>
       </section>
 
       <section class="card">
@@ -91,13 +99,16 @@
       </section>
 
       <section class="card wide">
-        <h2>Use as Real Webcam + Mic in Zoom / FaceTime / Meet / WhatsApp <span class="pill">macOS</span></h2>
+        <h2>Use as Real Webcam + Mic in WhatsApp &amp; Messenger <span class="pill ok">macOS • Best Setup</span></h2>
         <ul>
-          <li>Install free open-source <b>OBS Studio</b> (Virtual Camera) and <b>BlackHole 2ch</b> (Virtual Microphone): <code>brew install --cask obs blackhole-2ch</code> (reboot once after BlackHole installs).</li>
-          <li>In macOS <b>Audio MIDI Setup</b>, set <b>BlackHole 2ch</b> sample rate to <b>48000 Hz</b> to prevent lip-sync drift.</li>
-          <li>In <b>Mac Receiver</b> (Chrome): click <b>Enable Audio Output</b>, pick <b>BlackHole 2ch</b> in the output dropdown, and use <b>Sync Beep</b> + the delay slider if needed.</li>
-          <li>In OBS Studio: capture the Receiver window (use <b>Clean OBS Feed</b> button) or add the VDO.Ninja View URL as a Browser Source, then click <b>Start Virtual Camera</b>.</li>
-          <li>For pro cellular + Wi-Fi bonding (4K60), pair free open-source <b>Moblin</b> on iOS App Store with <b>MediaMTX</b> + <b>Tailscale</b>.</li>
+          <li><b>One-time Mac setup:</b> Run <code>./setup-mac-cam-mic.sh</code> (installs <b>BlackHole 2ch</b> virtual mic driver, checks <b>OBS Studio</b> Virtual Camera extension, opens Audio MIDI Setup &amp; OBS). Reboot once if macOS doesn't show BlackHole 2ch immediately.</li>
+          <li><b>Lock sample rate:</b> In macOS <b>Audio MIDI Setup</b>, set <b>BlackHole 2ch</b> to <b>48,000 Hz</b> (prevents lip-sync drift).</li>
+          <li><b>Option A — OBS All-in-One (Recommended, no Chrome tab needed):</b>
+            Add the <b>OBS Browser Source URL</b> above in OBS (<code>1920x1080</code>, check <b>Control audio via OBS</b>).
+            In OBS <i>Settings → Audio → Monitoring Device</i> pick <b>BlackHole 2ch</b>, set Browser Source audio monitoring to <b>Monitor Only (mute output)</b>, then click <b>Start Virtual Camera</b>.</li>
+          <li><b>Option B — Chrome Receiver fallback:</b> Open <b>Mac Receiver</b> in Chrome, click <b>Show Names</b> once, select <b>BlackHole 2ch</b>, click <b>Enable Audio Output</b>, and capture that window in OBS Virtual Camera.</li>
+          <li><b>WhatsApp Desktop &amp; Messenger (Chrome) settings:</b> Camera = <code>OBS Virtual Camera</code>, Microphone = <code>BlackHole 2ch</code>, Speaker = <code>MacBook Speakers / Headphones</code> (<b>never</b> set macOS default Output to BlackHole 2ch or callers will hear echo!).</li>
+          <li><b>No-echo calls:</b> Keep <b>Audio: Call Mode</b> ON on the iPhone sender (default) when using Mac speakers; switch to <b>Studio Raw</b> only with headphones.</li>
         </ul>
       </section>
     </div>
@@ -137,12 +148,14 @@
       const base = baseUrl();
       const sender = `${base}sender.html?room=${encodeURIComponent(room)}`;
       const receiver = `${base}receiver.html?room=${encodeURIComponent(room)}`;
+      const obsReceiver = `${base}receiver.html?room=${encodeURIComponent(room)}&clean=1&autoaudio=1&obs=1`;
       const vdoPush = `https://vdo.ninja/?push=${encodeURIComponent(room)}&lowlatency&stereo=0&audiobitrate=128&quality=1`;
       const vdoView = `https://vdo.ninja/?view=${encodeURIComponent(room)}&lowlatency&sync=0`;
       const vdoRemote = `https://vdo.ninja/?view=${encodeURIComponent(room)}&buffer=400&sync=0`;
 
       document.getElementById("senderUrl").textContent = sender;
       document.getElementById("openReceiver").href = receiver;
+      document.getElementById("obsReceiverUrl").textContent = obsReceiver;
       document.getElementById("vdoPush").textContent = vdoPush;
       document.getElementById("vdoView").textContent = vdoView;
       document.getElementById("openVdoView").href = vdoView;
