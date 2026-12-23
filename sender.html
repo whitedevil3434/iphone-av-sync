@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <title>iPhone Sender — Camera + Mic Sync</title>
+  <style>
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body { margin: 0; height: 100%; background: #000; color: #f1f5f9; font-family: -apple-system, BlinkMacSystemFont, sans-serif; overflow: hidden; }
+    video { width: 100%; height: 100%; object-fit: cover; background: #050814; }
+    .hud { position: fixed; inset: 0; display: flex; flex-direction: column; justify-content: space-between; padding: 14px env(safe-area-inset-right) 20px env(safe-area-inset-left); pointer-events: none; }
+    .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; pointer-events: auto; background: rgba(9,14,28,0.72); backdrop-filter: blur(10px); padding: 10px 12px; border-radius: 14px; border: 1px solid rgba(148,163,184,0.25); }
+    .status { font-size: 13px; font-weight: 600; display: flex; align-items: center; gap: 7px; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: #f59e0b; }
+    .dot.live { background: #22c55e; box-shadow: 0 0 10px #22c55e; }
+    .dot.err { background: #ef4444; }
+    .stats { font-size: 11px; color: #cbd5e1; font-family: ui-monospace, SFMono-Regular, monospace; }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; width: 100%; }
+    button, select { border: 1px solid rgba(148,163,184,0.35); background: rgba(15,23,42,0.88); color: #fff; padding: 10px 13px; border-radius: 10px; font-size: 13px; font-weight: 600; }
+    button.primary { background: #0284c7; border-color: #38bdf8; }
+    button.active { background: #16a34a; border-color: #4ade80; }
+    button.danger { background: #dc2626; border-color: #f87171; }
+    #flash { position: fixed; inset: 0; background: #fff; opacity: 0; pointer-events: none; z-index: 50; transition: opacity 40ms linear; }
+    #stealth { position: fixed; inset: 0; background: #000; z-index: 60; display: none; align-items: center; justify-content: center; color: #475569; font-size: 13px; text-align: center; }
+    #meterWrap { width: 100%; height: 5px; background: rgba(255,255,255,0.15); border-radius: 99px; overflow: hidden; }
+    #meterBar { height: 100%; width: 0%; background: #22c55e; }
+  </style>
+</head>
+<body>
+  <video id="preview" autoplay playsinline muted></video>
+  <div id="flash"></div>
+  <div id="stealth" onclick="toggleStealth(false)">Streaming active (battery saver)<br/>Tap anywhere to wake screen</div>
+
+  <div class="hud">
+    <div class="bar">
+      <div>
+        <div class="status"><span class="dot" id="dot"></span><span id="stateLabel">Tap Start to sync Camera + Mic</span></div>
+        <div class="stats" id="stats">Ready</div>
+      </div>
+      <div id="meterWrap"><div id="meterBar"></div></div>
+    </div>
+
+    <div class="bar">
+      <div class="controls">
+        <button class="primary" id="startBtn" onclick="startAll()">Start Camera + Mic</button>
+        <button onclick="flipCamera()">Flip</button>
+        <button id="micBtn" onclick="toggleMic()">Mic: ON</button>
+        <button id="rawAudioBtn" onclick="toggleRawAudio()">Studio Raw: ON</button>
+        <select id="preset" onchange="applyQuality()">
+          <option value="1080p30" selected>1080p 30fps</option>
+          <option value="1080p60">1080p 60fps</option>
+          <option value="720p30">720p 30fps (Far)</option>
+          <option value="720p60">720p 60fps</option>
+        </select>
+        <button onclick="runSyncTest()">Sync Beep</button>
+        <button onclick="toggleStealth(true)">Dim</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="./vendor/peerjs.min.js"></script>
+  <script>
+    const params = new URLSearchParams(location.search);
+    const room = (params.get("room") || localStorage.getItem("avsync_room") || "defaultroom").replace(/[^a-zA-Z0-9_-]/g, "");
+    const receiverId = `avsync-${room}-rx`;
+
+    const PRESETS = {
+      "1080p30": { width: 1920, height: 1080, frameRate: 30 },
+      "1080p60": { width: 1920, height: 1080, frameRate: 60 },
+      "720p30": { width: 1280, height: 720, frameRate: 30 },
+      "720p60": { width: 1280, height: 720, frameRate: 60 }
+    };
+
+    const peerOpts = {
+      config: {
+        iceServers: [
+          { urls: "stun:stun.l.google.com:19302" },
+          { urls: "stun:stun.cloudflare.com:3478" }
+        ],
+        bundlePolicy: "max-bundle",
+        rtcpMuxPolicy: "require"
+      }
+    };
+
+    let peer = null;
+    let call = null;
+    let conn = null;
+    let localStream = null;
+    let audioCtx = null;
+    let analyser = null;
+    let wakeLock = null;
+    let facingMode = "environment";
+    let micEnabled = true;
+    let rawAudio = true;
+    let started = false;
+    let statsTimer = null;
+    let retryTimer = null;
+
+    function setStatus(text, mode = "wait") {
+      document.getElementById("stateLabel").textContent = text;
+      document.getElementById("dot").className = "dot" + (mode === "live" ? " live" : mode === "err" ? " err" : "");
+    }
+
+    async function acquireWakeLock() {
+      try { if ("wakeLock" in navigator) wakeLock = await navigator.wakeLock.request("screen"); } catch (_) {}
+    }
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && started) acquireWakeLock();
+    });
+
+    function toggleStealth(on) {
+      document.getElementById("stealth").style.display = on ? "flex" : "none";
+    }
+
+    async function openMedia() {
+      const p = PRESETS[document.getElementById("preset").value] || PRESETS["1080p30"];
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: facingMode }, width: { ideal: p.width }, height: { ideal: p.height }, frameRate: { ideal: p.frameRate } },
+        audio: { sampleRate: { ideal: 48000 }, channelCount: { ideal: 1 }, echoCancellation: !rawAudio, noiseSuppression: !rawAudio, autoGainControl: !rawAudio }
+      });
+      if (localStream) localStream.getTracks().forEach((t) => t.stop());
+      localStream = stream;
+      localStream.getAudioTracks().forEach((t) => (t.enabled = micEnabled));
+      document.getElementById("preview").srcObject = localStream;
+      setupMeter(localStream);
+      return localStream;
+    }
+
+    function setupMeter(stream) {
+      try {
+        if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
+        if (audioCtx.state === "suspended") audioCtx.resume();
+        const src = audioCtx.createMediaStreamSource(stream);
+        analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 256;
+        src.connect(analyser);
+        const data = new Uint8Array(analyser.frequencyBinCount);
+        const tick = () => {
+          if (!analyser) return;
+          analyser.getByteTimeDomainData(data);
+          let peak = 0;
+          for (let i = 0; i < data.length; i++) {
+            const v = Math.abs(data[i] - 128) / 128;
+            if (v > peak) peak = v;
+          }
+          document.getElementById("meterBar").style.width = `${Math.min(100, Math.round(peak * 180))}%`;
+          requestAnimationFrame(tick);
+        };
+        tick();
+      } catch (_) {}
+    }
+
+    function connectToReceiver() {
+      if (!peer || peer.destroyed || !localStream) return;
+      clearTimeout(retryTimer);
+      setStatus(`Calling Mac Receiver (room: ${room})…`, "wait");
+
+      if (call) { try { call.close(); } catch (_) {} }
+      call = peer.call(receiverId, localStream);
+      if (call) {
+        const pc = call.peerConnection;
+        if (pc) {
+          pc.onconnectionstatechange = () => {
+            if (pc.connectionState === "connected") {
+              setStatus("LIVE — Camera + Mic Synced", "live");
+            } else if (pc.connectionState === "disconnected" || pc.connectionState === "failed") {
+              setStatus("Reconnecting to Mac…", "err");
+              clearTimeout(retryTimer);
+              retryTimer = setTimeout(connectToReceiver, 1800);
+            }
+          };
+        }
+        call.on("close", () => {
+          if (started) {
+            setStatus("Disconnected — retrying…", "wait");
+            clearTimeout(retryTimer);
+            retryTimer = setTimeout(connectToReceiver, 2000);
+          }
+        });
+      }
+
+      if (conn) { try { conn.close(); } catch (_) {} }
+      conn = peer.connect(receiverId, { reliable: true });
+      conn.on("data", (msg) => {
+        if (msg?.type === "control") {
+          if (msg.action === "flip-camera") flipCamera();
+          if (msg.action === "toggle-mic") toggleMic();
+          if (msg.action === "sync-test") runSyncTest();
+        }
+      });
+
+      clearInterval(statsTimer);
+      statsTimer = setInterval(reportStats, 1500);
+    }
+
+    function initPeer() {
+      const rand = Math.random().toString(36).slice(2, 7);
+      if (peer) { try { peer.destroy(); } catch (_) {} }
+      peer = new Peer(`avsync-${room}-tx-${rand}`, peerOpts);
+      peer.on("open", () => {
+        connectToReceiver();
+      });
+      peer.on("error", (err) => {
+        if (err.type === "peer-unavailable") {
+          setStatus("Waiting for Mac Receiver to open…", "wait");
+          clearTimeout(retryTimer);
+          retryTimer = setTimeout(connectToReceiver, 2000);
+        } else {
+          setStatus("Signal error: " + err.type + " (retrying)", "err");
+          clearTimeout(retryTimer);
+          retryTimer = setTimeout(() => { if (peer && peer.disconnected) peer.reconnect(); else connectToReceiver(); }, 2500);
+        }
+      });
+      peer.on("disconnected", () => {
+        setStatus("Signal dropped — reconnecting…", "err");
+        setTimeout(() => { try { peer.reconnect(); } catch (_) {} }, 1500);
+      });
+    }
+
+    async function reportStats() {
+      const pc = call?.peerConnection;
+      if (!pc) return;
+      const stats = await pc.getStats();
+      let rtt = 0, fps = 0, w = 0, h = 0;
+      stats.forEach((r) => {
+        if (r.type === "candidate-pair" && r.state === "succeeded" && r.currentRoundTripTime != null) rtt = Math.round(r.currentRoundTripTime * 1000);
+        if (r.type === "outbound-rtp" && r.kind === "video") {
+          fps = Math.round(r.framesPerSecond || 0);
+          w = r.frameWidth || 0;
+          h = r.frameHeight || 0;
+        }
+      });
+      document.getElementById("stats").textContent = `${w}x${h} @ ${fps}fps • RTT ${rtt}ms • ${facingMode}`;
+      if (conn?.open) conn.send({ type: "telemetry", rtt, fps, w, h });
+    }
+
+    async function startAll() {
+      try {
+        await openMedia();
+        started = true;
+        document.getElementById("startBtn").className = "active";
+        document.getElementById("startBtn").textContent = "Streaming…";
+        await acquireWakeLock();
+        initPeer();
+      } catch (err) {
+        setStatus("Camera/Mic denied: " + err.message, "err");
+      }
+    }
+
+    async function replaceMediaTracks() {
+      await openMedia();
+      const pc = call?.peerConnection;
+      if (!pc) return;
+      for (const sender of pc.getSenders()) {
+        if (!sender.track) continue;
+        const next = sender.track.kind === "video" ? localStream.getVideoTracks()[0] : localStream.getAudioTracks()[0];
+        if (next) await sender.replaceTrack(next);
+      }
+    }
+
+    async function flipCamera() {
+      facingMode = facingMode === "environment" ? "user" : "environment";
+      if (started) await replaceMediaTracks();
+    }
+
+    function toggleMic() {
+      micEnabled = !micEnabled;
+      if (localStream) localStream.getAudioTracks().forEach((t) => (t.enabled = micEnabled));
+      document.getElementById("micBtn").textContent = `Mic: ${micEnabled ? "ON" : "MUTED"}`;
+      document.getElementById("micBtn").className = micEnabled ? "" : "danger";
+    }
+
+    async function toggleRawAudio() {
+      rawAudio = !rawAudio;
+      document.getElementById("rawAudioBtn").textContent = `Studio Raw: ${rawAudio ? "ON" : "OFF"}`;
+      if (started) await replaceMediaTracks();
+    }
+
+    async function applyQuality() {
+      if (started) await replaceMediaTracks();
+    }
+
+    function runSyncTest() {
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
+      if (audioCtx.state === "suspended") audioCtx.resume();
+      requestAnimationFrame(() => {
+        const flash = document.getElementById("flash");
+        flash.style.opacity = "1";
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.frequency.value = 1000;
+        gain.gain.value = 0.35;
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        const now = audioCtx.currentTime;
+        osc.start(now);
+        osc.stop(now + 0.08);
+        setTimeout(() => { flash.style.opacity = "0"; }, 80);
+        if (conn?.open) conn.send({ type: "sync-beacon", t: Date.now() });
+      });
+    }
+
+    window.addEventListener("online", () => { if (started) connectToReceiver(); });
+  </script>
+</body>
+</html>
