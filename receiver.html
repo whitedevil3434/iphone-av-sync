@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Mac Receiver — iPhone Camera + Mic Sync</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #070b16; color: #e5ecff; font-family: -apple-system, BlinkMacSystemFont, sans-serif; height: 100vh; display: flex; flex-direction: column; }
+    .topbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px; background: #0f172a; border-bottom: 1px solid #24324e; }
+    .status { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: #f59e0b; }
+    .dot.live { background: #22c55e; box-shadow: 0 0 10px #22c55e; }
+    .stats { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px; color: #93c5fd; }
+    .stage { flex: 1; display: flex; align-items: center; justify-content: center; position: relative; overflow: hidden; background: #000; }
+    video { max-width: 100%; max-height: 100%; width: 100%; height: 100%; object-fit: contain; }
+    .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: center; padding: 10px 14px; background: #0f172a; border-top: 1px solid #24324e; font-size: 12px; }
+    button, select, input[type=range] { border: 1px solid #334155; background: #1e293b; color: #f8fafc; padding: 7px 11px; border-radius: 8px; font-size: 12px; cursor: pointer; }
+    button.primary { background: #0284c7; border-color: #38bdf8; }
+    .meter { width: 110px; height: 8px; background: #1e293b; border-radius: 99px; overflow: hidden; border: 1px solid #334155; }
+    .meter > div { height: 100%; width: 0%; background: #22c55e; }
+    body.clean .topbar, body.clean .controls { display: none; }
+    #exitClean { display: none; position: fixed; top: 10px; right: 10px; z-index: 20; opacity: 0.45; }
+    body.clean #exitClean { display: block; }
+  </style>
+</head>
+<body>
+  <button id="exitClean" onclick="document.body.classList.remove('clean')">Exit Clean Feed</button>
+
+  <div class="topbar">
+    <div class="status"><span class="dot" id="dot"></span><span id="stateLabel">Starting receiver…</span></div>
+    <div class="stats" id="stats">No stream yet</div>
+  </div>
+
+  <div class="stage">
+    <video id="remoteVideo" autoplay playsinline muted></video>
+  </div>
+
+  <div class="controls">
+    <button class="primary" id="audioBtn" onclick="enableAudio()">Enable Audio Output</button>
+    <label>Audio Sync Delay: <b id="delayLabel">0 ms</b>
+      <input id="delaySlider" type="range" min="0" max="1000" step="10" value="0" oninput="setDelay(this.value)" />
+    </label>
+    <div class="meter" title="iPhone Mic Level"><div id="vuBar"></div></div>
+    <select id="outputSelect" onchange="changeAudioOutput(this.value)" title="Pick BlackHole 2ch in Chrome">
+      <option value="">Default Output</option>
+    </select>
+    <button onclick="sendControl('flip-camera')">Flip Cam</button>
+    <button onclick="sendControl('toggle-mic')">Toggle Mic</button>
+    <button onclick="sendControl('sync-test')">Sync Beep</button>
+    <button onclick="document.body.classList.add('clean')">Clean OBS Feed</button>
+  </div>
+
+  <script src="./vendor/peerjs.min.js"></script>
+  <script>
+    const params = new URLSearchParams(location.search);
+    const room = (params.get("room") || localStorage.getItem("avsync_room") || "defaultroom").replace(/[^a-zA-Z0-9_-]/g, "");
+    const receiverId = `avsync-${room}-rx`;
+
+    const peerOpts = {
+      config: {
+        iceServers: [
+          { urls: "stun:stun.l.google.com:19302" },
+          { urls: "stun:stun.cloudflare.com:3478" }
+        ],
+        bundlePolicy: "max-bundle",
+        rtcpMuxPolicy: "require"
+      }
+    };
+
+    let peer = null;
+    let activeCall = null;
+    let activeConn = null;
+    let audioCtx = null;
+    let delayNode = null;
+    let analyser = null;
+    let audioEnabled = false;
+    let remoteStream = null;
+    let statsTimer = null;
+
+    function setStatus(text, live = false) {
+      document.getElementById("stateLabel").textContent = text;
+      document.getElementById("dot").className = "dot" + (live ? " live" : "");
+    }
+
+    function sendControl(action) {
+      if (activeConn?.open) activeConn.send({ type: "control", action });
+    }
+
+    function setDelay(ms) {
+      document.getElementById("delayLabel").textContent = `${ms} ms`;
+      if (delayNode) delayNode.delayTime.value = Number(ms) / 1000;
+    }
+
+    async function refreshOutputs() {
+      if (!navigator.mediaDevices?.enumerateDevices) return;
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const sel = document.getElementById("outputSelect");
+      const current = sel.value;
+      sel.innerHTML = `<option value="">Default Output</option>`;
+      devices.filter((d) => d.kind === "audiooutput").forEach((d) => {
+        const opt = document.createElement("option");
+        opt.value = d.deviceId;
+        opt.textContent = d.label || `Audio Output ${d.deviceId.slice(0, 6)}`;
+        sel.appendChild(opt);
+      });
+      sel.value = current;
+    }
+
+    async function changeAudioOutput(deviceId) {
+      if (!audioCtx || !audioCtx.setSinkId) return;
+      try { await audioCtx.setSinkId(deviceId || ""); } catch (err) { alert("Output routing failed: " + err.message); }
+    }
+
+    function connectAudioGraph(stream) {
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
+      if (audioCtx.state === "suspended") audioCtx.resume();
+      const src = audioCtx.createMediaStreamSource(stream);
+      delayNode = audioCtx.createDelay(2.0);
+      delayNode.delayTime.value = Number(document.getElementById("delaySlider").value) / 1000;
+      analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 256;
+      src.connect(delayNode);
+      delayNode.connect(analyser);
+      analyser.connect(audioCtx.destination);
+      const data = new Uint8Array(analyser.frequencyBinCount);
+      const tick = () => {
+        if (!analyser) return;
+        analyser.getByteTimeDomainData(data);
+        let peak = 0;
+        for (let i = 0; i < data.length; i++) {
+          const v = Math.abs(data[i] - 128) / 128;
+          if (v > peak) peak = v;
+        }
+        document.getElementById("vuBar").style.width = `${Math.min(100, Math.round(peak * 180))}%`;
+        requestAnimationFrame(tick);
+      };
+      tick();
+    }
+
+    async function enableAudio() {
+      audioEnabled = true;
+      document.getElementById("audioBtn").textContent = "Audio Active (48kHz)";
+      document.getElementById("audioBtn").className = "";
+      if (remoteStream) connectAudioGraph(remoteStream);
+      await refreshOutputs();
+    }
+
+    async function pollStats() {
+      const pc = activeCall?.peerConnection;
+      if (!pc) return;
+      const stats = await pc.getStats();
+      let fps = 0, w = 0, h = 0, vj = 0, aj = 0, lost = 0, rtt = 0;
+      stats.forEach((r) => {
+        if (r.type === "inbound-rtp" && r.kind === "video") {
+          fps = Math.round(r.framesPerSecond || 0);
+          w = r.frameWidth || 0;
+          h = r.frameHeight || 0;
+          vj = Math.round((r.jitter || 0) * 1000);
+          lost = r.packetsLost || 0;
+        }
+        if (r.type === "inbound-rtp" && r.kind === "audio") aj = Math.round((r.jitter || 0) * 1000);
+        if (r.type === "candidate-pair" && r.state === "succeeded" && r.currentRoundTripTime != null) rtt = Math.round(r.currentRoundTripTime * 1000);
+      });
+      document.getElementById("stats").textContent = `${w}x${h} @ ${fps}fps • RTT ${rtt}ms • V-Jitter ${vj}ms • A-Jitter ${aj}ms • Lost ${lost}`;
+    }
+
+    function initPeer() {
+      peer = new Peer(receiverId, peerOpts);
+      peer.on("open", () => {
+        setStatus(`Waiting for iPhone Sender (room: ${room})…`, false);
+      });
+      peer.on("call", (incoming) => {
+        if (activeCall) { try { activeCall.close(); } catch (_) {} }
+        activeCall = incoming;
+        incoming.answer();
+        incoming.on("stream", (stream) => {
+          remoteStream = stream;
+          document.getElementById("remoteVideo").srcObject = stream;
+          if (audioEnabled) connectAudioGraph(stream);
+          setStatus("LIVE — Camera + Mic Synced", true);
+          clearInterval(statsTimer);
+          statsTimer = setInterval(pollStats, 1200);
+        });
+        incoming.on("close", () => {
+          setStatus(`iPhone disconnected — waiting (room: ${room})…`, false);
+        });
+      });
+      peer.on("connection", (conn) => {
+        activeConn = conn;
+        conn.on("data", (msg) => {
+          if (msg?.type === "sync-beacon") setStatus("SYNC BEACON received!", true);
+        });
+      });
+      peer.on("disconnected", () => {
+        setStatus("Signal dropped — reconnecting…", false);
+        setTimeout(() => { try { peer.reconnect(); } catch (_) {} }, 1500);
+      });
+      peer.on("error", (err) => {
+        setStatus("Receiver error: " + err.type, false);
+      });
+    }
+
+    initPeer();
+    refreshOutputs();
+  </script>
+</body>
+</html>
