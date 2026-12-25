@@ -45,6 +45,7 @@
       <div class="controls">
         <button class="primary" id="startBtn" onclick="startAll()">Start Camera + Mic</button>
         <button onclick="flipCamera()">Flip</button>
+        <button id="camBtn" onclick="toggleCamera()">Cam: ON</button>
         <button id="micBtn" onclick="toggleMic()">Mic: ON</button>
         <button id="rawAudioBtn" class="active" onclick="toggleRawAudio()">Audio: Call Mode</button>
         <select id="preset" onchange="applyQuality()">
@@ -93,6 +94,7 @@
     let meterRafId = null;
     let wakeLock = null;
     let facingMode = "environment";
+    let camEnabled = true;
     let micEnabled = true;
     // Default false = Call Mode (echoCancellation/noiseSuppression/AGC ON) for WhatsApp & Messenger calls
     let rawAudio = params.get("mode") === "raw";
@@ -153,6 +155,7 @@
         audio: { sampleRate: { ideal: 48000 }, channelCount: { ideal: 1 }, echoCancellation: !rawAudio, noiseSuppression: !rawAudio, autoGainControl: !rawAudio }
       });
       localStream = stream;
+      localStream.getVideoTracks().forEach((t) => (t.enabled = camEnabled));
       localStream.getAudioTracks().forEach((t) => (t.enabled = micEnabled));
       document.getElementById("preview").srcObject = localStream;
       setupMeter(localStream);
@@ -307,6 +310,17 @@
     async function flipCamera() {
       facingMode = facingMode === "environment" ? "user" : "environment";
       if (started) await replaceMediaTracks();
+    }
+
+    function toggleCamera() {
+      camEnabled = !camEnabled;
+      if (localStream) localStream.getVideoTracks().forEach((t) => (t.enabled = camEnabled));
+      const btn = document.getElementById("camBtn");
+      btn.textContent = `Cam: ${camEnabled ? "ON" : "OFF"}`;
+      btn.className = camEnabled ? "" : "danger";
+      document.getElementById("preview").style.opacity = camEnabled ? "1" : "0.1";
+      if (!camEnabled) setStatus(micEnabled ? "Audio-Only — Mic ON, Cam OFF" : "Cam OFF & Mic Muted", micEnabled ? "live" : "wait");
+      else if (started) setStatus("LIVE — Camera + Mic Synced", "live");
     }
 
     function toggleMic() {
