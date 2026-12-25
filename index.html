@@ -99,6 +99,36 @@
       </section>
 
       <section class="card wide">
+        <h2>3. Public Cloudflare Gateway → MacCamControl Live Sync <span class="pill ok">HTTPS • Zero Local IP</span></h2>
+        <div class="muted">Connect your iPhone (on Wi-Fi or 4G/5G anywhere) directly to your Mac's <b>MacCamControl</b> menu bar app through your public Cloudflare HTTPS tunnel—no local IP or certificate warnings.</div>
+        <div class="row">
+          <input id="gatewayInput" style="flex:1;min-width:240px;font-family:monospace;" placeholder="https://your-tunnel.trycloudflare.com" aria-label="Cloudflare Gateway URL" />
+          <button class="primary" onclick="applyGateway()">Save &amp; Update Links</button>
+        </div>
+        <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;">
+          <div>
+            <div class="muted" style="margin-bottom:4px;"><b>iPhone Camera + Mic Sender (Public CF):</b></div>
+            <div class="url-box" id="cfSenderUrl">Set a Cloudflare gateway URL above</div>
+            <div class="row" style="margin-top:6px;">
+              <a class="btn primary" id="openCfSender" target="_blank" rel="noopener">Open Sender</a>
+              <button onclick="copyEl('cfSenderUrl')">Copy</button>
+              <button onclick="showCfQr('cfSenderUrl')">Show QR</button>
+            </div>
+          </div>
+          <div>
+            <div class="muted" style="margin-bottom:4px;"><b>MacCamControl Companion PWA (Public CF):</b></div>
+            <div class="url-box" id="cfPwaUrl">Set a Cloudflare gateway URL above</div>
+            <div class="row" style="margin-top:6px;">
+              <a class="btn" id="openCfPwa" target="_blank" rel="noopener">Open PWA</a>
+              <button onclick="copyEl('cfPwaUrl')">Copy</button>
+              <button onclick="showCfQr('cfPwaUrl')">Show QR</button>
+            </div>
+          </div>
+        </div>
+        <div class="muted">Security note: quick <code>trycloudflare.com</code> URLs are random and unauthenticated—treat the link like a password or put Cloudflare Access in front of it for permanent use.</div>
+      </section>
+
+      <section class="card wide">
         <h2>Use as Real Webcam + Mic in WhatsApp &amp; Messenger <span class="pill ok">macOS • Best Setup</span></h2>
         <ul>
           <li><b>One-time Mac setup:</b> Run <code>./setup-mac-cam-mic.sh</code> (installs <b>BlackHole 2ch</b> virtual mic driver, checks <b>OBS Studio</b> Virtual Camera extension, opens Audio MIDI Setup &amp; OBS). Reboot once if macOS doesn't show BlackHole 2ch immediately.</li>
@@ -167,9 +197,40 @@
       updateLinks(randomRoom());
     }
 
+    function updateGatewayLinks(raw) {
+      const gw = (raw || "").trim().replace(/\/+$/, "");
+      if (gw && /^https:\/\/[a-zA-Z0-9.-]+(:\d+)?$/.test(gw)) {
+        localStorage.setItem("avsync_cf_gateway", gw);
+        document.getElementById("gatewayInput").value = gw;
+        const cfSender = `${gw}/sender`;
+        const cfPwa = `${gw}/pwa/`;
+        document.getElementById("cfSenderUrl").textContent = cfSender;
+        document.getElementById("cfPwaUrl").textContent = cfPwa;
+        document.getElementById("openCfSender").href = cfSender;
+        document.getElementById("openCfPwa").href = cfPwa;
+      } else {
+        document.getElementById("gatewayInput").value = "";
+        document.getElementById("cfSenderUrl").textContent = "Paste your https://*.trycloudflare.com URL above";
+        document.getElementById("cfPwaUrl").textContent = "Paste your https://*.trycloudflare.com URL above";
+        document.getElementById("openCfSender").removeAttribute("href");
+        document.getElementById("openCfPwa").removeAttribute("href");
+      }
+    }
+
+    function applyGateway() {
+      updateGatewayLinks(document.getElementById("gatewayInput").value);
+    }
+
+    function showCfQr(id) {
+      const val = document.getElementById(id).textContent.trim();
+      if (val.startsWith("https://")) renderQr(val);
+    }
+
     document.getElementById("roomInput").addEventListener("change", (e) => updateLinks(e.target.value));
-    const urlRoom = new URLSearchParams(location.search).get("room");
+    const urlParams = new URLSearchParams(location.search);
+    const urlRoom = urlParams.get("room");
     updateLinks(urlRoom || localStorage.getItem("avsync_room") || randomRoom());
+    updateGatewayLinks(urlParams.get("gateway") || localStorage.getItem("avsync_cf_gateway") || "");
   </script>
 </body>
 </html>
